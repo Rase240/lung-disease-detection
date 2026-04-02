@@ -1,0 +1,476 @@
+---
+title: "Lung Disease Detection using R"
+author: "Student"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Lung Disease Risk Prediction
+
+**Dataset:** Lung Disease Patient Clinical Data
+
+The dataset has 470 patient records with clinical features including lung function tests (FVC, FEC1), binary test results (PEFR, O2, ABG values), scan type, age, smoking status, and existing conditions. The target is **Risk** (Risk = at risk, Safe = not at risk).
+
+Since most columns are binary flags rather than continuous measurements, this is basically a binary classification problem on a mix of numeric and categorical features. There's also a class imbalance issue which will be accounted for via up-sampling during cross-validation.
+
+---
+
+## Step 1 — Install and Load Libraries
+
+```{r message=FALSE, warning=FALSE}
+pkgs <- c(
+  "readxl", "tidyverse", "caret", "randomForest",
+  "e1071", "pROC", "ggplot2",
+  "corrplot", "scales", "viridis", "knitr"
+)
+
+for (pkg in pkgs) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg)
+  }
+}
+
+invisible(lapply(pkgs, library, character.only = TRUE))
+cat("libraries loaded\n")
+```
+
+---
+
+## Step 2 — Load the Dataset
+
+```{r}
+df_raw <- read_excel("lung_disease.xlsx")
+df_raw <- as.data.frame(df_raw)
+
+cat("Shape:", nrow(df_raw), "rows x", ncol(df_raw), "cols\n")
+head(df_raw)
+```
+
+---
+
+## Step 3 — Exploratory Data Analysis
+
+```{r}
+# Pre-clean the target variable for EDA to match model training levels
+df_eda <- df_raw %>%
+  mutate(Risk = ifelse(Risk == "T", "Risk", "Safe")) %>%
+  mutate(Risk = factor(Risk, levels = c("Risk", "Safe")))
+
+str(df_eda)
+summary(df_eda)
+```
+
+```{r}
+miss <- colSums(is.na(df_eda))
+miss_df <- data.frame(Feature = names(miss), Missing = miss) %>%
+  filter(Missing > 0) %>% arrange(desc(Missing))
+
+if (nrow(miss_df) == 0) cat("no missing values\n") else print(miss_df)
+```
+
+```{r}
+cat("Risk distribution:\n")
+print(table(df_eda$Risk))
+cat("\nAs percentage:\n")
+print(round(prop.table(table(df_eda$Risk)) * 100, 1))
+
+risk_df <- as.data.frame(table(df_eda$Risk))
+names(risk_df) <- c("Risk", "Count")
+risk_df$Pct <- round(risk_df$Count / sum(risk_df$Count) * 100, 1)
+
+ggplot(risk_df, aes(x = Risk, y = Count, fill = Risk)) +
+  geom_bar(stat = "identity", width = 0.5, color = "white") +
+  geom_text(aes(label = paste0(Count, "\n(", Pct, "%)")), vjust = -0.3, size = 4.5) +
+  scale_fill_manual(values = c("Safe" = "#3A86FF", "Risk" = "#FF006E")) +
+  labs(title = "Risk Class Distribution", x = "Target Class", y = "Count") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+ggplot(df_eda, aes(x = Risk, y = AGE, fill = Risk)) +
+  geom_boxplot(alpha = 0.7, outlier.size = 1.5) +
+  scale_fill_manual(values = c("Safe" = "#3A86FF", "Risk" = "#FF006E")) +
+  labs(title = "Age by Risk Group", x = "Target Class", y = "Age") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+cont_df <- df_eda %>%
+  select(FVC, FEC1, Risk) %>%
+  pivot_longer(cols = c(FVC, FEC1), names_to = "Metric", values_to = "Value")
+
+ggplot(cont_df, aes(x = Risk, y = Value, fill = Risk)) +
+  geom_boxplot(alpha = 0.7) +
+  facet_wrap(~Metric, scales = "free_y") +
+  scale_fill_manual(values = c("Safe" = "#3A86FF", "Risk" = "#FF006E")) +
+  labs(title = "FVC and FEC1 by Risk", x = "Target Class", y = "Value") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r}
+binary_cols <- c("smoke", "PEFR", "O2", "ABG-P-O2", "ABG-P-CO2", "ABG-pH Level",
+                 "Asthama", "Other diseaes")
+
+bin_pct <- lapply(binary_cols, function(col) {
+  df_eda %>%
+    group_by(Risk) %>%
+    summarise(Pct_T = mean(.data[[col]] == "T") * 100, .groups = "drop") %>%
+    mutate(Feature = col)
+}) %>% bind_rows()
+
+ggplot(bin_pct, aes(x = Feature, y = Pct_T, fill = Risk)) +
+  geom_bar(stat = "identity", position = "dodge", width = 0.6) +
+  scale_fill_manual(values = c("Safe" = "#3A86FF", "Risk" = "#FF006E")) +
+  labs(title = "% Positive Result per Feature by Risk Group",
+       x = NULL, y = "% with T") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+```
+
+---
+
+## Step 4 — Preprocessing
+
+```{r}
+df <- df_raw
+
+# drop Patient — it's just an ID
+df <- df %>% select(-Patient)
+
+# encode all T/F binary columns as 0/1
+tf_cols <- c("smoke", "PEFR", "O2", "ABG-P-O2", "ABG-P-CO2",
+             "ABG-pH Level", "Asthama", "Other diseaes")
+
+for (col in tf_cols) {
+  df[[col]] <- ifelse(df[[col]] == "T", 1L, 0L)
+}
+
+# encode Scan as numeric
+df$Scan <- as.numeric(as.factor(df$Scan))
+
+# IMPORTANT FIX 1: Change T/F to safe strings to prevent caret evaluation bugs
+df$Risk <- ifelse(df$Risk == "T", "Risk", "Safe")
+
+# encode target as factor — Risk first so it's treated as the positive class
+df$Risk <- factor(df$Risk, levels = c("Risk", "Safe"))
+
+# remove duplicates
+n_before <- nrow(df)
+df <- distinct(df)
+cat("Removed", n_before - nrow(df), "duplicate rows\n")
+cat("Final:", nrow(df), "rows x", ncol(df), "cols\n")
+
+# KEY FIX 2: sanitize names on df FIRST, then derive feature_cols.
+names(df) <- make.names(names(df))
+
+# feature_cols derived AFTER name sanitization
+feature_cols <- setdiff(names(df), "Risk")
+
+preProc   <- preProcess(df[, feature_cols], method = c("center", "scale"))
+df_scaled <- predict(preProc, df[, feature_cols])
+df_scaled$Risk <- df$Risk
+```
+
+---
+
+## Step 5 — Train/Test Split
+
+```{r}
+set.seed(42)
+
+train_idx  <- createDataPartition(df_scaled$Risk, p = 0.8, list = FALSE)
+train_data <- df_scaled[ train_idx, ]
+test_data  <- df_scaled[-train_idx, ]
+
+X_train <- train_data[, feature_cols]
+y_train <- train_data$Risk
+X_test  <- test_data[, feature_cols]
+y_test  <- test_data$Risk
+
+cat("Train:", nrow(train_data), "| Test:", nrow(test_data), "\n")
+cat("Train class balance:\n")
+print(table(y_train))
+```
+
+---
+
+## Step 6 — Model Training
+
+```{r}
+# IMPORTANT FIX 3: Handling imbalance universally using 'up' sampling
+ctrl <- trainControl(
+  method          = "cv",
+  number          = 5,
+  verboseIter     = FALSE,
+  classProbs      = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final",
+  sampling        = "up"  # Up-samples minority class during CV automatically
+)
+```
+
+```{r message=FALSE, warning=FALSE}
+# logistic regression
+set.seed(42)
+model_lr <- train(x = X_train, y = y_train, method = "glm",
+                  family = "binomial",
+                  trControl = ctrl, metric = "ROC")
+cat("LR  CV AUC:", round(max(model_lr$results$ROC), 4), "\n")
+```
+
+```{r message=FALSE, warning=FALSE}
+# random forest
+set.seed(42)
+model_rf <- train(x = X_train, y = y_train, method = "rf",
+                  trControl = ctrl, metric = "ROC",
+                  tuneGrid = expand.grid(mtry = c(2, 3, 4, floor(sqrt(ncol(X_train))))))
+cat("RF  CV AUC:", round(max(model_rf$results$ROC), 4), "\n")
+```
+
+```{r message=FALSE, warning=FALSE}
+# svm
+set.seed(42)
+model_svm <- train(x = X_train, y = y_train, method = "svmRadial",
+                   trControl = ctrl, metric = "ROC",
+                   tuneLength = 5)
+cat("SVM CV AUC:", round(max(model_svm$results$ROC), 4), "\n")
+```
+
+---
+
+## Step 7 — Evaluation
+
+```{r}
+pred_lr  <- predict(model_lr,  X_test)
+pred_rf  <- predict(model_rf,  X_test)
+pred_svm <- predict(model_svm, X_test)
+
+# Explicitly defining positive class to prevent evaluation inversions
+cm_lr  <- confusionMatrix(pred_lr,  y_test, positive = "Risk")
+cm_rf  <- confusionMatrix(pred_rf,  y_test, positive = "Risk")
+cm_svm <- confusionMatrix(pred_svm, y_test, positive = "Risk")
+
+get_metrics <- function(cm, model_name) {
+  data.frame(
+    Model       = model_name,
+    Accuracy    = round(cm$overall["Accuracy"],    4),
+    Sensitivity = round(cm$byClass["Sensitivity"], 4),
+    Specificity = round(cm$byClass["Specificity"], 4),
+    F1          = round(cm$byClass["F1"],          4),
+    Kappa       = round(cm$overall["Kappa"],       4)
+  )
+}
+
+results <- rbind(
+  get_metrics(cm_lr,  "Logistic Regression"),
+  get_metrics(cm_rf,  "Random Forest"),
+  get_metrics(cm_svm, "SVM")
+)
+rownames(results) <- NULL
+print(results)
+```
+
+```{r}
+results_long <- results %>%
+  select(Model, Accuracy, Sensitivity, Specificity, F1) %>%
+  pivot_longer(cols = -Model, names_to = "Metric", values_to = "Value")
+
+model_order <- results_long %>%
+  group_by(Model) %>%
+  summarise(MeanVal = mean(Value, na.rm = TRUE), .groups = "drop") %>%
+  arrange(desc(MeanVal)) %>%
+  pull(Model)
+
+results_long$Model <- factor(results_long$Model, levels = model_order)
+```
+
+
+```{r}
+```
+
+
+```{r}
+ggplot(results_long, aes(x = Model, y = Value, fill = Metric)) +
+  geom_bar(stat = "identity", position = "dodge", width = 0.7) +
+  geom_text(aes(label = round(Value, 2)),
+            position = position_dodge(0.7), vjust = -0.4, size = 2.8) +
+  scale_fill_viridis_d(option = "cividis") +
+  scale_y_continuous(limits = c(0, 1.15), labels = scales::percent) +
+  labs(title = "Model Performance Comparison", x = NULL, y = "Score") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+```{r}
+best_model_name <- results$Model[which.max(results$F1)]
+cat("Best model (by F1):", best_model_name, "\n")
+
+best_pred <- switch(best_model_name,
+  "Logistic Regression" = pred_lr,
+  "Random Forest"       = pred_rf,
+  "SVM"                 = pred_svm
+)
+
+cm_df <- as.data.frame(confusionMatrix(best_pred, y_test, positive = "Risk")$table)
+names(cm_df) <- c("Predicted", "Actual", "Freq")
+
+ggplot(cm_df, aes(x = Predicted, y = Actual, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Freq), size = 8, fontface = "bold", color = "white") +
+  scale_fill_gradient(low = "#3A86FF", high = "#FF006E") +
+  labs(title = paste("Confusion Matrix —", best_model_name),
+       x = "Predicted", y = "Actual") +
+  theme_minimal(base_size = 13)
+```
+
+---
+
+## Step 8 — ROC Curves
+
+```{r}
+prob_lr  <- predict(model_lr,  X_test, type = "prob")[, "Risk"]
+prob_rf  <- predict(model_rf,  X_test, type = "prob")[, "Risk"]
+prob_svm <- predict(model_svm, X_test, type = "prob")[, "Risk"]
+
+# Convert tests back to binary 1/0 for pROC
+y_bin <- as.numeric(y_test == "Risk")
+
+roc_lr  <- roc(y_bin, prob_lr,  quiet = TRUE)
+roc_rf  <- roc(y_bin, prob_rf,  quiet = TRUE)
+roc_svm <- roc(y_bin, prob_svm, quiet = TRUE)
+
+plot(roc_rf,  col = "#3A86FF", lwd = 2, main = "ROC Curves — All Models")
+lines(roc_lr,  col = "#FF006E", lwd = 2)
+lines(roc_svm, col = "#FB5607", lwd = 2)
+abline(a = 0, b = 1, lty = 2, col = "gray60")
+
+legend("bottomright",
+  legend = c(
+    paste0("Random Forest  (AUC=", round(auc(roc_rf),  3), ")"),
+    paste0("Logistic Reg   (AUC=", round(auc(roc_lr),  3), ")"),
+    paste0("SVM            (AUC=", round(auc(roc_svm), 3), ")")
+  ),
+  col = c("#3A86FF", "#FF006E", "#FB5607"),
+  lwd = 2, cex = 0.85
+)
+```
+
+---
+
+## Step 9 — Feature Importance
+
+```{r}
+imp_rf_raw <- varImp(model_rf, scale = TRUE)$importance
+imp_rf <- data.frame(
+  Feature    = rownames(imp_rf_raw),
+  Importance = rowMeans(imp_rf_raw)
+) %>% arrange(desc(Importance))
+
+ggplot(imp_rf, aes(x = reorder(Feature, Importance), y = Importance, fill = Importance)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  scale_fill_viridis_c(option = "rocket", direction = -1) +
+  labs(title = "Feature Importance — Random Forest", x = NULL, y = "Importance") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+---
+
+## Step 10 — Cross-Validation Summary
+
+```{r}
+model_list <- list(
+  "Logistic Regression" = model_lr,
+  "Random Forest"       = model_rf,
+  "SVM"                 = model_svm
+)
+
+resamps <- resamples(model_list)
+summary(resamps)
+dotplot(resamps, metric = "ROC", main = "Cross-Validated AUC per Model")
+```
+
+```{r}
+resamp_df <- as.data.frame(resamps$values) %>%
+  select(contains("ROC")) %>%
+  pivot_longer(everything(), names_to = "Model", values_to = "AUC") %>%
+  mutate(Model = gsub("~ROC", "", Model))
+
+ggplot(resamp_df, aes(x = Model, y = AUC, fill = Model)) +
+  geom_violin(alpha = 0.6, draw_quantiles = c(0.25, 0.5, 0.75)) +
+  geom_jitter(width = 0.1, size = 2, alpha = 0.6) +
+  scale_fill_viridis_d(option = "mako") +
+  labs(title = "CV AUC Distribution", x = NULL, y = "AUC") +
+  theme_minimal() +
+  theme(legend.position = "none",
+        axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+---
+
+## Step 11 — Save Best Model
+
+```{r}
+best_model_obj <- switch(best_model_name,
+  "Logistic Regression" = model_lr,
+  "Random Forest"       = model_rf,
+  "SVM"                 = model_svm
+)
+
+saveRDS(best_model_obj, "best_lung_model.rds")
+saveRDS(preProc,        "preprocessor.rds")
+cat("Saved:", best_model_name, "\n")
+```
+
+---
+
+## Step 12 — Predict on a New Patient
+
+```{r}
+loaded_model   <- readRDS("best_lung_model.rds")
+loaded_preProc <- readRDS("preprocessor.rds")
+
+new_patient        <- X_test[1, , drop = FALSE]
+new_patient_scaled <- predict(loaded_preProc, new_patient)
+
+pred_class <- predict(loaded_model, new_patient_scaled)
+pred_probs <- predict(loaded_model, new_patient_scaled, type = "prob")
+
+cat("Predicted Risk:", as.character(pred_class), "\n")
+cat("Actual Risk:   ", as.character(y_test[1]), "\n\n")
+print(round(pred_probs, 4))
+
+prob_df <- data.frame(
+  Class       = c("Risk", "Safe"),
+  Probability = as.numeric(pred_probs[, c("Risk", "Safe")])
+)
+
+ggplot(prob_df, aes(x = Class, y = Probability, fill = Class)) +
+  geom_bar(stat = "identity", width = 0.4) +
+  geom_text(aes(label = paste0(round(Probability * 100, 1), "%")),
+            vjust = -0.4, size = 5) +
+  scale_fill_manual(values = c("Risk" = "#FF006E", "Safe" = "#3A86FF")) +
+  scale_y_continuous(limits = c(0, 1.1), labels = scales::percent) +
+  labs(title = "Predicted Risk Probability for New Patient",
+       x = NULL, y = "Probability") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+---
+
+## Conclusions
+
+The dataset had a mix of continuous features (FVC, FEC1, AGE) and binary clinical test results (PEFR, O2, ABG values, Asthma, other diseases). Because of the heavy class imbalance (~15% at-risk), I implemented `caret`'s automated up-sampling within the cross-validation structure to ensure the models learned to identify the minority class properly without overfitting. Model selection was prioritized by evaluating F1 score, sensitivity, and AUC rather than raw accuracy.
+
+The feature importance plots highlight which specific clinical tests and patient characteristics drive the risk predictions the most, providing actionable insights.
+
+Things that could improve this further:
+
+- More extensive hyperparameter tuning for SVM.
+- Trying a stacked/ensemble approach combining the strengths of tree-based and linear models.
+- Calculating SHAP values for explaining individual predictions to clinicians.
